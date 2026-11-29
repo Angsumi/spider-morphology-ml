@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Spider Identification Key</title>
-<meta name="description" content="Interactive multi-entry key to 45 spider species from morphological characters. Data measured by Mimangsa Darshan Chakraborty (Mizoram University).">
+<meta name="description" content="Interactive multi-entry key to 45 spider species from morphological characters. Morphological data measured by Mimangsa Darshan Chakraborty, Shruti Smita Malik and Guruswami Gurusubramanian.">
 <style>
 :root{
   --bg:#f7f6f2; --panel:#ffffff; --ink:#1d1f1c; --muted:#62675f; --line:#dcdcd4;
@@ -120,7 +120,7 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
   <footer>
     <span id="credit"></span>. Data licensed CC BY 4.0.
     Source and data: <a href="https://github.com/Angsumi/spider-morphology-ml">github.com/Angsumi/spider-morphology-ml</a>.
-    This is an identification aid for the species in this dataset. Confirm with a specialist or the literature.
+    This is an identification aid for the species in this dataset. Confirm with a Taxonomist.
   </footer>
 </div>
 
@@ -130,15 +130,15 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
   const $ = s => document.querySelector(s);
   const TOL = 0.15;              // numeric answers within 15% outside a species' range count as half a match
   const STORE = "spider-key-v1";
-  let K, answers = {}, openSp = null, showAll = false, showExpert = false;
+  let K, answers = {}, skipped = {}, openSp = null, showAll = false, showExpert = false;
 
   const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const fmt = v => (Math.round(v * 100) / 100).toString();
 
-  function save(){ try{ localStorage.setItem(STORE, JSON.stringify({answers, showExpert})); }catch(e){} }
+  function save(){ try{ localStorage.setItem(STORE, JSON.stringify({answers, skipped, showExpert})); }catch(e){} }
   function load(){
-    try{ const s = JSON.parse(localStorage.getItem(STORE) || "{}"); answers = s.answers || {}; showExpert = !!s.showExpert; }
-    catch(e){ answers = {}; }
+    try{ const s = JSON.parse(localStorage.getItem(STORE) || "{}"); answers = s.answers || {}; skipped = s.skipped || {}; showExpert = !!s.showExpert; }
+    catch(e){ answers = {}; skipped = {}; }
   }
 
   // Score one species against one answered question: 1 match, 0.5 near, 0 conflict, null no data.
@@ -174,7 +174,7 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     const cands = pool.length > 1 ? pool : ranked.slice(0, 8).map(r => r.sp);
     let best = null, bestH = 0;
     for (const q of K.questions){
-      if (q.kind !== "choice" || answers[q.id] !== undefined) continue;
+      if (q.kind !== "choice" || answers[q.id] !== undefined || skipped[q.id]) continue;
       if (q.level === "Expert" && !showExpert) continue;
       const w = new Array(q.options.length).fill(0); let tot = 0;
       for (const sp of cands){
@@ -205,18 +205,19 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
   }
 
   function qHtml(q){
-    const a = answers[q.id], done = a !== undefined;
+    const a = answers[q.id], isSkipped = !!skipped[q.id], done = a !== undefined;
     const tag = q.level === "Expert" ? `<span class="tag expert">expert</span>` : "";
-    const clear = done ? `<button class="clear" type="button" data-clear="${q.id}">clear</button>` : "";
+    const clear = (done || isSkipped) ? `<button class="clear" type="button" data-clear="${q.id}">clear</button>` : "";
+    const skipBtn = `<button type="button" class="opt skip-opt" data-skip="${q.id}" aria-pressed="${isSkipped}">Not sure / skip</button>`;
     let body;
     if (q.kind === "choice"){
       body = `<div class="opts" role="group" aria-label="${esc(q.text)}">` + q.options.map((o, i) =>
-        `<button type="button" class="opt" data-q="${q.id}" data-i="${i}" aria-pressed="${a === i}">${esc(o)}<small>${q.n_species[i]} spp.</small></button>`
-      ).join("") + `</div>`;
+        `<button type="button" class="opt" data-q="${q.id}" data-i="${i}" aria-pressed="${a === i}">${esc(o)}</button>`
+      ).join("") + skipBtn + `</div>`;
     } else {
       const step = q.integer ? "1" : "any";
       body = `<div class="num"><input type="number" inputmode="decimal" step="${step}" min="0" data-num="${q.id}" aria-label="${esc(q.text)}" value="${done ? a : ""}" placeholder="${q.unit || "value"}">
-        <span class="hint">${q.unit ? esc(q.unit) + " · " : ""}seen in data: ${fmt(q.min)}–${fmt(q.max)}</span></div>`;
+        ${q.unit ? `<span class="hint">${esc(q.unit)}</span>` : ""}${skipBtn}</div>`;
     }
     return `<div class="q${done ? " done" : ""}" id="q${q.id}"><div class="qhead"><p class="qtext">${esc(q.text)}</p><span>${tag} ${clear}</span></div>${body}</div>`;
   }
@@ -289,10 +290,18 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     const t = e.target.closest("button"); if (!t) return;
     if (t.dataset.q){
       const id = +t.dataset.q, i = +t.dataset.i;
+      delete skipped[id];
       if (answers[id] === i) delete answers[id]; else answers[id] = i;
       const y = window.scrollY; refresh(); window.scrollTo(0, y);
+    } else if (t.dataset.skip){
+      const id = +t.dataset.skip;
+      delete answers[id];
+      if (skipped[id]) delete skipped[id]; else skipped[id] = true;
+      const y = window.scrollY; refresh(); window.scrollTo(0, y);
     } else if (t.dataset.clear){
-      delete answers[+t.dataset.clear]; const y = window.scrollY; refresh(); window.scrollTo(0, y);
+      const id = +t.dataset.clear;
+      delete answers[id]; delete skipped[id];
+      const y = window.scrollY; refresh(); window.scrollTo(0, y);
     } else if (t.dataset.sp){
       openSp = openSp === t.dataset.sp ? null : t.dataset.sp; renderResults();
     } else if (t.dataset.goto){
@@ -303,12 +312,12 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     const t = e.target;
     if (t.dataset && t.dataset.num){
       const id = +t.dataset.num, v = parseFloat(t.value);
-      if (Number.isFinite(v)) answers[id] = v; else delete answers[id];
+      if (Number.isFinite(v)){ delete skipped[id]; answers[id] = v; } else delete answers[id];
       const y = window.scrollY; refresh(); window.scrollTo(0, y);
     }
   });
   $("#expert").addEventListener("change", e => { showExpert = e.target.checked; refresh(); });
-  $("#resetBtn").addEventListener("click", () => { answers = {}; openSp = null; showAll = false; refresh(); window.scrollTo({top: 0, behavior: "smooth"}); });
+  $("#resetBtn").addEventListener("click", () => { answers = {}; skipped = {}; openSp = null; showAll = false; refresh(); window.scrollTo({top: 0, behavior: "smooth"}); });
   $("#moreBtn").addEventListener("click", () => { showAll = !showAll; renderResults(); });
   $("#suggestBtn").addEventListener("click", () => {
     const q = suggest(rank());
@@ -320,6 +329,7 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     const valid = new Set(K.questions.map(q => q.id));
     load();
     for (const k of Object.keys(answers)) if (!valid.has(+k)) delete answers[k];
+    for (const k of Object.keys(skipped)) if (!valid.has(+k)) delete skipped[k];
     $("#expert").checked = showExpert;
     $("#nsp").textContent = K.species.length;
     $("#credit").textContent = K.credit;

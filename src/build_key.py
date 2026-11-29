@@ -106,7 +106,7 @@ def build() -> dict:
 
     return {
         "title": "Spider identification key",
-        "credit": "Morphological data measured by Mimangsa Darshan Chakraborty (Mizoram University)",
+        "credit": "Morphological data measured by Mimangsa Darshan Chakraborty, Shruti Smita Malik and Guruswami Gurusubramanian",
         "license": "Data CC BY 4.0",
         "species": species,
         "questions": questions,
