@@ -102,6 +102,15 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
   <div class="toolbar">
     <button class="btn primary" id="suggestBtn" type="button">Suggest a question</button>
     <button class="btn" id="resetBtn" type="button">Start over</button>
+    <label class="switch">Model:
+      <select class="btn" id="modelSelect" aria-label="Inference model">
+        <option value="logreg">ML: Logistic Regression</option>
+        <option value="rf">ML: Random Forest (50 trees)</option>
+        <option value="dt">ML: Decision Tree</option>
+        <option value="knn">ML: KNN (k = 5)</option>
+        <option value="key">Morphological Key (Rule-based)</option>
+      </select>
+    </label>
     <label class="switch"><input type="checkbox" id="expert"> Show expert questions (microscope)</label>
     <span class="answered" id="answered" aria-live="polite"></span>
   </div>
@@ -130,14 +139,18 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
   const $ = s => document.querySelector(s);
   const TOL = 0.15;              // numeric answers within 15% outside a species' range count as half a match
   const STORE = "spider-key-v1";
-  let K, answers = {}, skipped = {}, openSp = null, showAll = false, showExpert = false;
+  let K, M = null, answers = {}, skipped = {}, openSp = null, showAll = false, showExpert = false, modelId = "logreg";
 
   const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const fmt = v => (Math.round(v * 100) / 100).toString();
 
-  function save(){ try{ localStorage.setItem(STORE, JSON.stringify({answers, skipped, showExpert})); }catch(e){} }
+  function save(){ try{ localStorage.setItem(STORE, JSON.stringify({answers, skipped, showExpert, modelId})); }catch(e){} }
   function load(){
-    try{ const s = JSON.parse(localStorage.getItem(STORE) || "{}"); answers = s.answers || {}; skipped = s.skipped || {}; showExpert = !!s.showExpert; }
+    try{
+      const s = JSON.parse(localStorage.getItem(STORE) || "{}");
+      answers = s.answers || {}; skipped = s.skipped || {}; showExpert = !!s.showExpert;
+      if (s.modelId) modelId = s.modelId;
+    }
     catch(e){ answers = {}; skipped = {}; }
   }
 
@@ -155,17 +168,105 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     return gap <= TOL * Math.max(Math.abs(a), 1e-9) ? 0.5 : 0;
   }
 
+  function softmax(logits){
+    const mx = Math.max(...logits);
+    const exps = logits.map(v => Math.exp(v - mx));
+    const sum = exps.reduce((a, b) => a + b, 0) || 1;
+    return exps.map(v => v / sum);
+  }
+
+  function evalTree(t, x){
+    let node = 0;
+    while (t.l[node] !== -1){
+      const f = t.f[node], val = x[f];
+      const goLeft = Number.isNaN(val) ? !!t.m[node] : val <= t.t[node];
+      node = goLeft ? t.l[node] : t.r[node];
+    }
+    return t.v[node];
+  }
+
+  function predictML(id){
+    if (!M || !M.models[id]) return null;
+    const nCls = M.species.length;
+    const probs = new Array(nCls).fill(0);
+    if (id === "logreg"){
+      const lr = M.models.logreg;
+      const logits = lr.b.slice();
+      for (const qm of M.questions){
+        const a = answers[qm.id];
+        if (a === undefined) continue;
+        if (qm.kind === "number"){
+          const z = (a - qm.mean) / qm.std;
+          for (let c = 0; c < nCls; c++) logits[c] += lr.W[c][qm.offset] * z;
+        } else {
+          const col = qm.offset + a;
+          for (let c = 0; c < nCls; c++) logits[c] += lr.W[c][col];
+        }
+      }
+      return softmax(logits);
+    }
+    if (id === "dt" || id === "rf"){
+      const last = M.questions[M.questions.length - 1];
+      const dim = last.offset + (last.kind === "number" ? 1 : last.n_options);
+      const x = new Array(dim).fill(NaN);
+      for (const qm of M.questions){
+        const a = answers[qm.id];
+        if (a === undefined) continue;
+        if (qm.kind === "number"){
+          x[qm.offset] = (a - qm.mean) / qm.std;
+        } else {
+          for (let k = 0; k < qm.n_options; k++) x[qm.offset + k] = (k === a) ? 1 : 0;
+        }
+      }
+      const trees = id === "dt" ? [M.models.dt.tree] : M.models.rf.trees;
+      for (const t of trees){
+        for (const [c, p] of evalTree(t, x)) probs[c] += p / trees.length;
+      }
+      return probs;
+    }
+    if (id === "knn"){
+      const knn = M.models.knn;
+      const dists = knn.prototypes.map(pr => {
+        let d2 = 0, cnt = 0;
+        for (let j = 0; j < M.questions.length; j++){
+          const qm = M.questions[j], a = answers[qm.id];
+          if (a === undefined || pr.x[j] === null) continue;
+          if (qm.kind === "number"){
+            const dz = (a - pr.x[j]) / qm.std;
+            d2 += dz * dz;
+          } else {
+            d2 += (a === pr.x[j]) ? 0 : 1;
+          }
+          cnt++;
+        }
+        return {y: pr.y, d: cnt ? Math.sqrt(d2 / cnt) : 1};
+      }).sort((a, b) => a.d - b.d).slice(0, knn.k);
+      let tot = 0;
+      for (const nb of dists){
+        const w = 1 / (nb.d + 1e-6);
+        probs[nb.y] += w; tot += w;
+      }
+      return tot ? probs.map(p => p / tot) : probs;
+    }
+    return null;
+  }
+
   function rank(){
     const qs = K.questions.filter(q => answers[q.id] !== undefined);
-    return K.species.map(sp => {
+    const useML = modelId !== "key" && M && M.models[modelId] && qs.length > 0;
+    const probs = useML ? predictML(modelId) : null;
+    return K.species.map((sp, idx) => {
       let s = 0, n = 0, bad = 0;
       for (const q of qs){
         const j = judge(q, sp, answers[q.id]);
         if (j === null) continue;
         n++; s += j; if (j === 0) bad++;
       }
-      return {sp, s, n, bad, frac: n ? s / n : 0};
-    }).sort((a, b) => b.frac - a.frac || a.bad - b.bad || b.n - a.n || a.sp.localeCompare(b.sp));
+      return {sp, s, n, bad, frac: n ? s / n : 0, prob: probs ? probs[idx] : null};
+    }).sort((a, b) => {
+      if (probs) return b.prob - a.prob || b.frac - a.frac || a.bad - b.bad || a.sp.localeCompare(b.sp);
+      return b.frac - a.frac || a.bad - b.bad || b.n - a.n || a.sp.localeCompare(b.sp);
+    });
   }
 
   // Next question: the unanswered multiple-choice question that best splits the current candidates.
@@ -235,14 +336,22 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     const ranked = rank();
     const nAns = Object.keys(answers).length;
     const clean = ranked.filter(r => r.bad === 0 && r.n > 0).length;
+    const activeML = modelId !== "key" && M && M.models[modelId] ? M.models[modelId] : null;
     $("#answered").textContent = nAns ? `${nAns} answered` : "";
-    $("#status").innerHTML = !nAns
-      ? `No answers yet. All <b>${K.species.length}</b> species are possible.`
-      : clean === 1
+    if (!nAns){
+      $("#status").innerHTML = activeML
+        ? `No answers yet. Using <b>${esc(activeML.name)}</b> locally in browser.`
+        : `No answers yet. All <b>${K.species.length}</b> species are possible.`;
+    } else if (activeML){
+      const top1 = ranked[0];
+      $("#status").innerHTML = `<b>${esc(top1.sp)}</b> (${(top1.prob * 100).toFixed(1)}%) via ${esc(activeML.name)}.`;
+    } else {
+      $("#status").innerHTML = clean === 1
         ? `<b>1 species</b> fits every answer.`
         : clean > 1
           ? `<b>${clean} species</b> fit every answer.`
           : `No species fits every answer. These come closest; check for a mistaken answer.`;
+    }
 
     const q = suggest(ranked);
     $("#suggest").innerHTML = q && (clean !== 1)
@@ -252,7 +361,8 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     const top = matchMedia("(max-width: 860px)").matches ? 3 : 10;
     const shown = showAll ? ranked : ranked.slice(0, top);
     $("#list").innerHTML = shown.map(r => {
-      const pct = r.n ? Math.round(100 * r.frac) : 0;
+      const isML = r.prob !== null;
+      const pct = isML ? Math.round(100 * r.prob) : (r.n ? Math.round(100 * r.frac) : 0);
       const open = openSp === r.sp;
       let detail = "";
       if (open){
@@ -263,10 +373,10 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
           return `<li>${mark}<span>${esc(q.text)}<br><span class="hint">This species: ${esc(stateText(q, r.sp))}</span></span></li>`;
         }).join("")}</ul></div>` : `<div class="detail hint">Answer a question to compare.</div>`;
       }
-      const score = r.n ? `${fmt(r.s)}/${r.n} match` : "";
+      const score = isML ? `${(r.prob * 100).toFixed(1)}%` : (r.n ? `${fmt(r.s)}/${r.n} match` : "");
       return `<li><button type="button" class="sp${open ? " open" : ""}" data-sp="${esc(r.sp)}" aria-expanded="${open}">
         <div class="sprow"><span class="spname">${esc(r.sp)}</span><span class="spscore">${score}</span></div>
-        ${nAns ? `<div class="bar${r.bad ? " low" : ""}"><i style="width:${pct}%"></i></div>` : ""}
+        ${nAns ? `<div class="bar${!isML && r.bad ? " low" : ""}"><i style="width:${pct}%"></i></div>` : ""}
       </button>${detail}</li>`;
     }).join("");
     const mb = $("#moreBtn");
@@ -317,6 +427,7 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     }
   });
   $("#expert").addEventListener("change", e => { showExpert = e.target.checked; refresh(); });
+  $("#modelSelect").addEventListener("change", e => { modelId = e.target.value; renderResults(); save(); });
   $("#resetBtn").addEventListener("click", () => { answers = {}; skipped = {}; openSp = null; showAll = false; refresh(); window.scrollTo({top: 0, behavior: "smooth"}); });
   $("#moreBtn").addEventListener("click", () => { showAll = !showAll; renderResults(); });
   $("#suggestBtn").addEventListener("click", () => {
@@ -324,12 +435,18 @@ footer{border-top:1px solid var(--line);padding:16px 0 32px;color:var(--muted);f
     if (q) gotoQ(q.id); else $("#status").textContent = "No further question separates the remaining species.";
   });
 
-  fetch("key-data.json").then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(data => {
+  Promise.all([
+    fetch("key-data.json").then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }),
+    fetch("ml-models.json").then(r => r.ok ? r.json() : null).catch(() => null),
+  ]).then(([data, models]) => {
     K = data;
+    M = models;
     const valid = new Set(K.questions.map(q => q.id));
     load();
     for (const k of Object.keys(answers)) if (!valid.has(+k)) delete answers[k];
     for (const k of Object.keys(skipped)) if (!valid.has(+k)) delete skipped[k];
+    if (!M || (!M.models[modelId] && modelId !== "key")) modelId = "key";
+    $("#modelSelect").value = modelId;
     $("#expert").checked = showExpert;
     $("#nsp").textContent = K.species.length;
     $("#credit").textContent = K.credit;
